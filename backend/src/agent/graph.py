@@ -1,4 +1,6 @@
+import json
 import os
+import re
 
 from agent.tools_and_schemas import SearchQueryList, Reflection
 from dotenv import load_dotenv
@@ -7,7 +9,30 @@ from langgraph.types import Send
 from langgraph.graph import StateGraph
 from langgraph.graph import START, END
 from langchain_core.runnables import RunnableConfig
-from google.genai import Client
+from langchain_openai import ChatOpenAI
+from tavily import TavilyClient
+
+
+def _parse_json_from_response(text: str) -> dict:
+    """从 LLM 响应文本中提取 JSON 对象。
+
+    DeepSeek 不支持 response_format 结构化输出，需要手动解析 JSON。
+    支持裸 JSON、带 ```json 代码块的格式。
+    """
+    # 尝试从 ```json ... ``` 代码块中提取
+    match = re.search(r"```(?:json)?\s*(\{.*?\})\s*```", text, re.DOTALL)
+    if match:
+        return json.loads(match.group(1))
+    # 尝试直接解析整段文本为 JSON
+    try:
+        return json.loads(text.strip())
+    except json.JSONDecodeError:
+        pass
+    # 尝试提取第一个 { ... } 块
+    match = re.search(r"\{.*\}", text, re.DOTALL)
+    if match:
+        return json.loads(match.group(0))
+    raise ValueError(f"无法从响应中解析 JSON: {text}")
 
 from agent.state import (
     OverallState,
@@ -19,32 +44,29 @@ from agent.configuration import Configuration
 from agent.prompts import (
     get_current_date,
     query_writer_instructions,
-    web_searcher_instructions,
     reflection_instructions,
     answer_instructions,
 )
-from langchain_google_genai import ChatGoogleGenerativeAI
-from agent.utils import (
-    get_citations,
-    get_research_topic,
-    insert_citation_markers,
-    resolve_urls,
-)
+from agent.utils import get_research_topic
 
 load_dotenv()
 
-if os.getenv("GEMINI_API_KEY") is None:
-    raise ValueError("GEMINI_API_KEY is not set")
+if os.getenv("OPENAI_API_KEY") is None:
+    raise ValueError("OPENAI_API_KEY is not set")
+if os.getenv("OPENAI_BASE_URL") is None:
+    raise ValueError("OPENAI_BASE_URL is not set")
+if os.getenv("TAVILY_API_KEY") is None:
+    raise ValueError("TAVILY_API_KEY is not set")
 
-# Used for Google Search API
-genai_client = Client(api_key=os.getenv("GEMINI_API_KEY"))
+# Used for Tavily Search API
+tavily_client = TavilyClient(api_key=os.getenv("TAVILY_API_KEY"))
 
 
 # Nodes
 def generate_query(state: OverallState, config: RunnableConfig) -> QueryGenerationState:
     """LangGraph node that generates search queries based on the User's question.
 
-    Uses Gemini 2.0 Flash to create an optimized search queries for web research based on
+    Uses the configured LLM to create optimized search queries for web research based on
     the User's question.
 
     Args:
@@ -60,14 +82,14 @@ def generate_query(state: OverallState, config: RunnableConfig) -> QueryGenerati
     if state.get("initial_search_query_count") is None:
         state["initial_search_query_count"] = configurable.number_of_initial_queries
 
-    # init Gemini 2.0 Flash
-    llm = ChatGoogleGenerativeAI(
+    # init LLM via OpenAI-compatible endpoint (DeepSeek)
+    llm = ChatOpenAI(
         model=configurable.query_generator_model,
         temperature=1.0,
         max_retries=2,
-        api_key=os.getenv("GEMINI_API_KEY"),
+        api_key=os.getenv("OPENAI_API_KEY"),
+        base_url=os.getenv("OPENAI_BASE_URL"),
     )
-    structured_llm = llm.with_structured_output(SearchQueryList)
 
     # Format the prompt
     current_date = get_current_date()
@@ -76,8 +98,10 @@ def generate_query(state: OverallState, config: RunnableConfig) -> QueryGenerati
         research_topic=get_research_topic(state["messages"]),
         number_queries=state["initial_search_query_count"],
     )
-    # Generate the search queries
-    result = structured_llm.invoke(formatted_prompt)
+    # Generate the search queries (DeepSeek 不支持结构化输出，手动解析 JSON)
+    response = llm.invoke(formatted_prompt)
+    parsed = _parse_json_from_response(response.content)
+    result = SearchQueryList(**parsed)
     return {"search_query": result.query}
 
 
@@ -93,9 +117,10 @@ def continue_to_web_research(state: QueryGenerationState):
 
 
 def web_research(state: WebSearchState, config: RunnableConfig) -> OverallState:
-    """LangGraph node that performs web research using the native Google Search API tool.
+    """LangGraph node that performs web research using the Tavily Search API.
 
-    Executes a web search using the native Google Search API tool in combination with Gemini 2.0 Flash.
+    Executes a web search using Tavily and synthesizes the results into a
+    cited summary using the configured LLM.
 
     Args:
         state: Current graph state containing the search query and research loop count
@@ -106,31 +131,64 @@ def web_research(state: WebSearchState, config: RunnableConfig) -> OverallState:
     """
     # Configure
     configurable = Configuration.from_runnable_config(config)
-    formatted_prompt = web_searcher_instructions.format(
-        current_date=get_current_date(),
-        research_topic=state["search_query"],
+
+    # 1. Perform Tavily search
+    search_response = tavily_client.search(
+        query=state["search_query"],
+        max_results=5,
+        search_depth="advanced",
     )
 
-    # Uses the google genai client as the langchain client doesn't return grounding metadata
-    response = genai_client.models.generate_content(
+    # 2. Build sources and context from search results
+    sources = []
+    context_parts = []
+    for idx, result in enumerate(search_response.get("results", [])):
+        short_url = f"https://tavily-search.com/id/{state['id']}-{idx}"
+        title = result.get("title", f"Source {idx + 1}")
+        label = title.split(".")[0] if title else f"Source {idx + 1}"
+        source = {
+            "label": label,
+            "short_url": short_url,
+            "value": result["url"],
+        }
+        sources.append(source)
+        context_parts.append(
+            f"[Source {idx + 1}] {title}\nURL: {result['url']}\n{result.get('content', '')}"
+        )
+
+    context = "\n\n---\n\n".join(context_parts)
+
+    # 3. Use LLM to synthesize search results into a cited summary
+    llm = ChatOpenAI(
         model=configurable.query_generator_model,
-        contents=formatted_prompt,
-        config={
-            "tools": [{"google_search": {}}],
-            "temperature": 0,
-        },
+        temperature=0,
+        max_retries=2,
+        api_key=os.getenv("OPENAI_API_KEY"),
+        base_url=os.getenv("OPENAI_BASE_URL"),
     )
-    # resolve the urls to short urls for saving tokens and time
-    resolved_urls = resolve_urls(
-        response.candidates[0].grounding_metadata.grounding_chunks, state["id"]
-    )
-    # Gets the citations and adds them to the generated text
-    citations = get_citations(response, resolved_urls)
-    modified_text = insert_citation_markers(response.text, citations)
-    sources_gathered = [item for citation in citations for item in citation["segments"]]
+
+    summary_prompt = f"""Based on the following search results, write a comprehensive summary about: "{state['search_query']}"
+
+Instructions:
+- Only include information found in the search results, don't make up any information.
+- When referencing information from a source, cite it using the format [Source 1], [Source 2], etc.
+- Write a well-structured summary with proper citations.
+
+Search Results:
+{context}
+"""
+    result = llm.invoke(summary_prompt)
+    modified_text = result.content
+
+    # 4. Replace [Source N] markers with markdown citation links
+    for idx, source in enumerate(sources):
+        modified_text = modified_text.replace(
+            f"[Source {idx + 1}]",
+            f" [{source['label']}]({source['short_url']})",
+        )
 
     return {
-        "sources_gathered": sources_gathered,
+        "sources_gathered": sources,
         "search_query": [state["search_query"]],
         "web_research_result": [modified_text],
     }
@@ -163,13 +221,16 @@ def reflection(state: OverallState, config: RunnableConfig) -> ReflectionState:
         summaries="\n\n---\n\n".join(state["web_research_result"]),
     )
     # init Reasoning Model
-    llm = ChatGoogleGenerativeAI(
+    llm = ChatOpenAI(
         model=reasoning_model,
         temperature=1.0,
         max_retries=2,
-        api_key=os.getenv("GEMINI_API_KEY"),
+        api_key=os.getenv("OPENAI_API_KEY"),
+        base_url=os.getenv("OPENAI_BASE_URL"),
     )
-    result = llm.with_structured_output(Reflection).invoke(formatted_prompt)
+    response = llm.invoke(formatted_prompt)
+    parsed = _parse_json_from_response(response.content)
+    result = Reflection(**parsed)
 
     return {
         "is_sufficient": result.is_sufficient,
@@ -241,12 +302,13 @@ def finalize_answer(state: OverallState, config: RunnableConfig):
         summaries="\n---\n\n".join(state["web_research_result"]),
     )
 
-    # init Reasoning Model, default to Gemini 2.5 Flash
-    llm = ChatGoogleGenerativeAI(
+    # init Reasoning Model
+    llm = ChatOpenAI(
         model=reasoning_model,
         temperature=0,
         max_retries=2,
-        api_key=os.getenv("GEMINI_API_KEY"),
+        api_key=os.getenv("OPENAI_API_KEY"),
+        base_url=os.getenv("OPENAI_BASE_URL"),
     )
     result = llm.invoke(formatted_prompt)
 

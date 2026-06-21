@@ -9,21 +9,21 @@ class Configuration(BaseModel):
     """The configuration for the agent."""
 
     query_generator_model: str = Field(
-        default="gemini-2.0-flash",
+        default="deepseek-chat",
         metadata={
             "description": "The name of the language model to use for the agent's query generation."
         },
     )
 
     reflection_model: str = Field(
-        default="gemini-2.5-flash",
+        default="deepseek-chat",
         metadata={
             "description": "The name of the language model to use for the agent's reflection."
         },
     )
 
     answer_model: str = Field(
-        default="gemini-2.5-pro",
+        default="deepseek-chat",
         metadata={
             "description": "The name of the language model to use for the agent's answer."
         },
@@ -35,7 +35,7 @@ class Configuration(BaseModel):
     )
 
     max_research_loops: int = Field(
-        default=2,
+        default=3,
         metadata={"description": "The maximum number of research loops to perform."},
     )
 
